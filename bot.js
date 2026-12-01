@@ -14,6 +14,8 @@ let cfg = { targetNumber: "", botPhone: "", runMinutes: 28, maxAgeMin: 45, reply
 let queue = [];
 const seen = new Set();
 let pairingRequested = false;
+let eventsSeen = 0;
+let heartbeatOn = false;
 
 // ---- logging: prints locally AND sends to the dashboard ----
 function log(...a) {
@@ -112,11 +114,20 @@ async function start() {
 // ---- status listener (registered once the WhatsApp connection is open) ----
 function registerStatusListener(sock) {
   const jidNum = (j) => String(j).split("@")[0].split(":")[0];
+  // Diagnostic: proves the bot is alive and shows whether WhatsApp is sending it ANYTHING
+  if (!heartbeatOn) {
+    heartbeatOn = true;
+    setInterval(() => log("[diag] Still listening. WhatsApp events received so far: " + eventsSeen), 60000);
+  }
 
-  sock.ev.on("messages.upsert", async ({ messages }) => {
+  sock.ev.on("messages.upsert", async ({ messages, type }) => {
     for (const msg of messages) {
       let stage = "detecting status";
       try {
+        eventsSeen++;
+        if (msg.key.remoteJid !== "status@broadcast") {
+          log("[diag] Non-status event (" + type + ") from " + jidNum(msg.key.remoteJid || "?") + ". Ignored.");
+        }
         if (msg.key.remoteJid !== "status@broadcast" || msg.key.fromMe) continue;
         if (seen.has(msg.key.id)) continue;
         seen.add(msg.key.id);
