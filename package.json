@@ -1,0 +1,10 @@
+{
+  "name": "whatsapp-status-bot",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": { "start": "node bot.js" },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.18",
+    "pino": "^9.0.0"
+  }
+}

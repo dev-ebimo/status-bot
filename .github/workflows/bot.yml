@@ -1,0 +1,41 @@
+name: status-bot
+
+# No schedule. Started only from your dashboard (or the Run workflow button).
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: status-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # Restore the saved WhatsApp login
+      - uses: actions/cache/restore@v4
+        with:
+          path: auth
+          key: wa-auth-${{ github.run_id }}
+          restore-keys: wa-auth-
+
+      - run: npm install
+
+      - run: node bot.js
+        env:
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          BOT_SECRET: ${{ secrets.BOT_SECRET }}
+
+      # Save the login for next time
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: auth
+          key: wa-auth-${{ github.run_id }}
