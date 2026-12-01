@@ -37,14 +37,22 @@ async function shutdown(msg, code = 0) {
 }
 
 // ---- config + stop flag from dashboard ----
+let configFailing = false;
+function errText(e) {
+  return e.message + (e.cause ? " (" + (e.cause.code || e.cause.message) + ")" : "");
+}
 async function loadConfig() {
   try {
     const r = await fetch(BASE + "/api/bot/config", { headers: H });
-    const d = await r.json();
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error("HTTP " + r.status + (d.error ? " " + d.error : ""));
+    if (configFailing) log("Dashboard connection restored.");
+    configFailing = false;
     if (d.config) cfg = { ...cfg, ...d.config };
     if (d.stop) await shutdown("Stop requested from dashboard. Shutting down.");
   } catch (e) {
-    console.log("config fetch failed:", e.message);
+    if (!configFailing) log("FAILED at stage 'loading dashboard config': " + errText(e) + " (check WORKER_URL and BOT_SECRET)");
+    configFailing = true;
   }
 }
 
@@ -84,29 +92,44 @@ async function start() {
   }
 
   sock.ev.on("connection.update", ({ connection, lastDisconnect }) => {
-    if (connection === "open") log("Bot connected. Watching for status posts...");
+    if (connection === "open") {
+      log("WhatsApp connected successfully.");
+      registerStatusListener(sock);
+      log("Monitoring target: " + (cfg.targetNumber || "(not set)"));
+    }
     if (connection === "close") {
       const code = lastDisconnect?.error?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
         shutdown("Logged out by WhatsApp. Click 'Reset WhatsApp login' in the dashboard, then start again.", 1);
       } else {
+        log("WhatsApp connection closed (code " + code + ": " + (lastDisconnect?.error?.message || "unknown") + "). Reconnecting...");
         start(); // reconnect
       }
     }
   });
+}
+
+// ---- status listener (registered once the WhatsApp connection is open) ----
+function registerStatusListener(sock) {
+  const jidNum = (j) => String(j).split("@")[0].split(":")[0];
 
   sock.ev.on("messages.upsert", async ({ messages }) => {
     for (const msg of messages) {
+      let stage = "detecting status";
       try {
         if (msg.key.remoteJid !== "status@broadcast" || msg.key.fromMe) continue;
         if (seen.has(msg.key.id)) continue;
         seen.add(msg.key.id);
 
+        log("New status detected.");
         const poster = msg.key.participant || msg.participant || "";
         const posterAlt = msg.key.participantAlt || msg.key.participantPn || "";
+        log("Status owner: " + jidNum(poster) + (posterAlt ? " (alt: " + jidNum(posterAlt) + ")" : ""));
+
+        stage = "matching target";
         const target = String(cfg.targetNumber || "").replace(/\D/g, "");
         if (!target || !(poster + posterAlt).includes(target)) {
-          log("Ignored status from: " + poster + " " + posterAlt);
+          log("Ignored: owner does not match target " + (target || "(not set)"));
           continue;
         }
 
@@ -116,28 +139,55 @@ async function start() {
           continue;
         }
 
-        const text = getText(msg.message).trim();
-        if (!text) continue;
-        log("Target status: " + text);
+        stage = "downloading status media";
+        const m = msg.message || {};
+        const mediaType = ["imageMessage", "videoMessage", "audioMessage", "documentMessage"].find((k) => m[k]);
+        if (mediaType) {
+          log("Downloading status media...");
+          log("Media type: " + mediaType + " (caption is read directly, file is not saved)");
+        } else {
+          log("No media attached (text status), nothing to download.");
+        }
 
+        stage = "extracting question";
+        log("Extracting question...");
+        const text = getText(msg.message).trim();
+        if (!text) {
+          log("No text or caption found in status (message types: " + Object.keys(m).join(", ") + "). Skipped.");
+          continue;
+        }
+        log("Extracted text: " + text);
+
+        stage = "AI generating response";
+        log("AI generating response...");
+        const t0 = Date.now();
         const res = await fetch(BASE + "/ask", { method: "POST", headers: H, body: JSON.stringify({ text }) });
-        const { reply } = await res.json();
+        const data = await res.json().catch(() => null);
+        for (const t of (data && data.trace) || []) log("  [worker] " + t);
+        if (!res.ok) throw new Error("Worker /ask returned HTTP " + res.status + ": " + ((data && data.error) || "no details"));
+        const reply = data && data.reply;
+        log("AI finished in " + (Date.now() - t0) + " ms.");
         if (!reply) {
           log("Not a question, skipped.");
           continue;
         }
+        log("Reply text: " + reply);
 
         if (!cfg.replyEnabled) {
-          log("[TEST MODE] Would reply: " + reply);
+          log("[TEST MODE] Reply not sent (Send replies is turned off).");
           continue;
         }
+
+        stage = "sending WhatsApp reply";
+        log("Sending WhatsApp reply...");
         await sock.sendMessage(poster, { text: reply }, { quoted: msg });
-        log("Replied: " + reply);
+        log("Reply sent successfully.");
       } catch (e) {
-        log("Error: " + e.message);
+        log("FAILED at stage '" + stage + "': " + errText(e));
       }
     }
   });
+  log("Status listener registered.");
 }
 
 // ---- boot ----

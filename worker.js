@@ -58,10 +58,14 @@ function parseJSON(out) {
   try { return m ? JSON.parse(m[0]) : null; } catch { return null; }
 }
 // Gemini with Google Search grounding: gives live, current-affairs answers.
-async function geminiAnswer(env, q) {
-  if (!env.GEMINI_KEY) return null;
+async function geminiAnswer(env, q, trace) {
+  if (!env.GEMINI_KEY) {
+    trace.push("Gemini skipped: GEMINI_KEY is not set in Cloudflare");
+    return null;
+  }
   const model = env.GEMINI_MODEL || "gemini-2.5-flash";
   try {
+    trace.push("Asking Gemini (" + model + ")...");
     const r = await fetch(
       "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
       {
@@ -81,14 +85,29 @@ async function geminiAnswer(env, q) {
       }
     );
     const d = await r.json();
+    if (!r.ok || d.error) {
+      trace.push("Gemini FAILED: HTTP " + r.status + " " + ((d.error && d.error.message) || "no details"));
+      return null;
+    }
     const parts = (d.candidates && d.candidates[0] && d.candidates[0].content && d.candidates[0].content.parts) || [];
-    return parts.map((p) => p.text || "").join("").trim() || null;
-  } catch {
+    const out = parts.map((p) => p.text || "").join("").trim();
+    if (!out) {
+      trace.push("Gemini returned an empty answer" + (d.promptFeedback ? " (blocked: " + JSON.stringify(d.promptFeedback) + ")" : ""));
+      return null;
+    }
+    trace.push("Gemini answered.");
+    return out;
+  } catch (e) {
+    trace.push("Gemini FAILED: " + e.message);
     return null;
   }
 }
-async function answer(env, text) {
-  if (!text || text.length < 3) return null;
+async function answer(env, text, trace) {
+  if (!text || text.length < 3) {
+    trace.push("Text too short (under 3 characters), skipped");
+    return null;
+  }
+  trace.push("Checking if the status is a question (Llama 8B)...");
   const step1 = await env.AI.run(FAST_MODEL, {
     messages: [
       {
@@ -101,10 +120,17 @@ async function answer(env, text) {
     max_tokens: 150,
   });
   const a = parseJSON(step1.response);
-  if (!a || !a.is_question) return null;
+  if (!a) {
+    trace.push("Question check returned unreadable output: " + String(step1.response).slice(0, 100));
+    return null;
+  }
+  trace.push("Question check: is_question=" + !!a.is_question);
+  if (!a.is_question) return null;
   const q = a.corrected || text;
-  const g = await geminiAnswer(env, q);
+  trace.push("Corrected question: " + q);
+  const g = await geminiAnswer(env, q, trace);
   if (g) return g;
+  trace.push("Falling back to Llama 70B...");
   const step2 = await env.AI.run(SMART_MODEL, {
     messages: [
       {
@@ -116,7 +142,9 @@ async function answer(env, text) {
     ],
     max_tokens: 250,
   });
-  return (step2.response || "").trim() || null;
+  const out = (step2.response || "").trim();
+  trace.push(out ? "Llama 70B answered." : "Llama 70B returned an empty answer");
+  return out || null;
 }
 
 // ---------- Router ----------
@@ -134,7 +162,13 @@ export default {
 
       if (p === "/ask") {
         const { text } = await request.json();
-        return json({ reply: await answer(env, text) });
+        const trace = [];
+        try {
+          return json({ reply: await answer(env, text, trace), trace });
+        } catch (e) {
+          trace.push("Worker error: " + e.message);
+          return json({ error: e.message, trace }, 500);
+        }
       }
       if (p === "/api/bot/config")
         return json({ config: await getConfig(env), stop: !!(await env.KV.get("stop")) });
