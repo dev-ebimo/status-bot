@@ -57,17 +57,35 @@ function parseJSON(out) {
   const m = String(out || "").match(/\{[\s\S]*\}/);
   try { return m ? JSON.parse(m[0]) : null; } catch { return null; }
 }
-async function webSearch(env, q) {
-  if (!env.TAVILY_KEY) return "";
+// Gemini with Google Search grounding: gives live, current-affairs answers.
+async function geminiAnswer(env, q) {
+  if (!env.GEMINI_KEY) return null;
+  const model = env.GEMINI_MODEL || "gemini-2.5-flash";
   try {
-    const r = await fetch("https://api.tavily.com/search", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: "Bearer " + env.TAVILY_KEY },
-      body: JSON.stringify({ query: q, max_results: 3, include_answer: true }),
-    });
+    const r = await fetch(
+      "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_KEY },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{
+              text:
+                "Today's date is " + new Date().toDateString() +
+                ". Answer the question directly and briefly (1-3 sentences). Give ONLY the answer, no greetings, no restating the question, no citations or links. Use Google Search for current facts.",
+            }],
+          },
+          contents: [{ role: "user", parts: [{ text: q }] }],
+          tools: [{ google_search: {} }],
+        }),
+      }
+    );
     const d = await r.json();
-    return ((d.answer || "") + "\n" + (d.results || []).map((x) => x.content).join("\n")).slice(0, 3000);
-  } catch { return ""; }
+    const parts = (d.candidates && d.candidates[0] && d.candidates[0].content && d.candidates[0].content.parts) || [];
+    return parts.map((p) => p.text || "").join("").trim() || null;
+  } catch {
+    return null;
+  }
 }
 async function answer(env, text) {
   if (!text || text.length < 3) return null;
@@ -85,16 +103,14 @@ async function answer(env, text) {
   const a = parseJSON(step1.response);
   if (!a || !a.is_question) return null;
   const q = a.corrected || text;
-  const context = await webSearch(env, q);
+  const g = await geminiAnswer(env, q);
+  if (g) return g;
   const step2 = await env.AI.run(SMART_MODEL, {
     messages: [
       {
         role: "system",
         content:
-          "Today's date is " + new Date().toDateString() + ". Answer the question directly and briefly (1-3 sentences). Give ONLY the answer, no greetings, no restating the question. " +
-          (context
-            ? "Use the web results below for current facts.\n\nWEB RESULTS:\n" + context
-            : "If it needs very recent info you can't be sure of, say so briefly."),
+          "Today's date is " + new Date().toDateString() + ". Answer the question directly and briefly (1-3 sentences). Give ONLY the answer, no greetings, no restating the question. If it needs very recent info you can't be sure of, say so briefly.",
       },
       { role: "user", content: q },
     ],

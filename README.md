@@ -18,7 +18,8 @@ back to the dashboard and reads its settings from it. Nothing runs unless you pr
    - `GH_TOKEN`: from Part 2 step 4
    - `GH_REPO`: `yourgithubname/status-bot` (type: Text is fine)
    - optional `GH_BRANCH`: only if your branch isn't `main`
-   - optional `TAVILY_KEY`: free key from tavily.com for live current-affairs answers
+   - `GEMINI_KEY`: API key from aistudio.google.com/apikey (answers questions with live Google Search)
+   - optional `GEMINI_MODEL`: only if you want a model other than `gemini-2.5-flash`
 6. Copy the worker URL (https://status-bot-brain.YOURNAME.workers.dev).
 
 ## Part 2: GitHub (5 min)
@@ -52,4 +53,3 @@ Tip: tick off "Send replies" first to test: answers appear in the logs but aren'
 - "Reset WhatsApp login" deletes the saved login (use it if WhatsApp logs the bot out).
 - Unofficial WhatsApp library: small risk of the bot number being restricted. Use a secondary number.
 - Free limits: GitHub gives 2,000 private-repo minutes/month (~66 full runs); Cloudflare KV free tier is plenty.
-"# status-bot" 
