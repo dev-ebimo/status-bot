@@ -19,6 +19,7 @@ let eventsSeen = 0;
 let geminiInfo = null;
 let heartbeatOn = false;
 let loginNoticeShown = false;
+const lidToPn = new Map();
 
 // ---- logging: prints locally AND sends to the dashboard ----
 function log(...a) {
@@ -72,6 +73,21 @@ function getText(m = {}) {
   );
 }
 
+// WhatsApp may identify people by an internal "@lid" ID instead of a phone number: remember lid -> phone pairs
+function learn(a, b) {
+  if (!a || !b) return;
+  a = String(a); b = String(b);
+  const lid = a.includes("@lid") ? a : b.includes("@lid") ? b : "";
+  const pn = a.includes("@lid") ? b : a;
+  if (!lid || pn.includes("@lid")) return;
+  const key = lid.split("@")[0].split(":")[0];
+  const num = pn.split("@")[0].split(":")[0];
+  if (lidToPn.get(key) === num) return;
+  lidToPn.set(key, num);
+  const t = String(cfg.targetNumber || "").replace(/\D/g, "");
+  if (t && num.includes(t)) log("Target's WhatsApp ID learned: " + key + " belongs to " + num);
+}
+
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState("auth");
   const { version } = await fetchLatestBaileysVersion();
@@ -83,6 +99,14 @@ async function start() {
   });
 
   sock.ev.on("creds.update", saveCreds);
+
+  // WhatsApp may identify people by an internal "@lid" ID instead of their phone number.
+  // Learn the lid -> phone pairs from contacts and messages so the target can still be recognised.
+  const learnContacts = (cs) => (cs || []).forEach((c) => { learn(c.lid, c.id); learn(c.id, c.phoneNumber); });
+  sock.ev.on("contacts.upsert", learnContacts);
+  sock.ev.on("contacts.update", learnContacts);
+  sock.ev.on("messaging-history.set", (h) => learnContacts(h && h.contacts));
+  sock.ev.on("lid-mapping.update", (m) => learn(m && m.lid, m && m.pn));
 
   // First-time login: pairing code (shown in the dashboard logs)
   if (!state.creds.registered && !pairingRequested) {
@@ -141,6 +165,8 @@ function registerStatusListener(sock) {
       let stage = "detecting status";
       try {
         eventsSeen++;
+        learn(msg.key.remoteJid, msg.key.remoteJidAlt);
+        learn(msg.key.participant, msg.key.participantAlt);
         if (msg.key.remoteJid !== "status@broadcast") {
           log("[diag] Non-status event (" + type + ") from " + jidNum(msg.key.remoteJid || "?") + (msg.pushName ? " (" + msg.pushName + ")" : "") + ". Ignored.");
         }
@@ -151,15 +177,26 @@ function registerStatusListener(sock) {
         log("New status detected.");
         const poster = msg.key.participant || msg.participant || "";
         const posterAlt = msg.key.participantAlt || msg.key.participantPn || "";
+        learn(poster, posterAlt);
         log("[diag] Status key: " + JSON.stringify(msg.key));
-        log("Status owner: " + jidNum(poster) + (posterAlt ? " (alt: " + jidNum(posterAlt) + ")" : ""));
+        log("Status owner: " + jidNum(poster) + (posterAlt ? " (alt: " + jidNum(posterAlt) + ")" : "") + (msg.pushName ? " (name: " + msg.pushName + ")" : ""));
 
         stage = "matching target";
         const target = String(cfg.targetNumber || "").replace(/\D/g, "");
-        if (!target || !(poster + posterAlt).includes(target)) {
-          log("Ignored: owner does not match target " + (target || "(not set)"));
+        const cands = [poster, posterAlt];
+        const learned = lidToPn.get(jidNum(poster));
+        if (learned) cands.push(learned + "@s.whatsapp.net");
+        try {
+          const pn = await sock.signalRepository?.lidMapping?.getPNForLID?.(poster);
+          if (pn) cands.push(pn);
+        } catch {}
+                if (String(poster).includes("@lid") && cands.length > 2) log("Resolved owner phone: " + cands.slice(2).map(jidNum).join(", "));
+        if (!target || !cands.join(" ").includes(target)) {
+          log("Ignored: owner does not match target " + (target || "(not set)") +
+            (String(poster).includes("@lid") && cands.length <= 2 ? ". Owner is an unresolved WhatsApp ID (@lid), so its phone number is unknown yet." : ""));
           continue;
         }
+        const replyJid = cands.find((c) => String(c).endsWith("@s.whatsapp.net")) || poster;
 
         const ageMin = (Date.now() / 1000 - Number(msg.messageTimestamp || 0)) / 60;
         if (ageMin > cfg.maxAgeMin) {
@@ -211,7 +248,7 @@ function registerStatusListener(sock) {
 
         stage = "sending WhatsApp reply";
         log("Sending WhatsApp reply...");
-        await sock.sendMessage(poster, { text: reply }, { quoted: msg });
+        await sock.sendMessage(replyJid, { text: reply }, { quoted: msg });
         log("Reply sent successfully.");
       } catch (e) {
         log("FAILED at stage '" + stage + "': " + errText(e));
