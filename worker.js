@@ -20,9 +20,22 @@ const json = (o, s = 200) => Response.json(o, { status: s });
 async function getConfig(env) {
   return { ...DEFAULT_CONFIG, ...((await env.KV.get("config", "json")) || {}) };
 }
+// Logs are stored as {t: time, l: line}. "Clear" records a cutoff time, and anything older than
+// the cutoff is hidden, so a stale KV copy can never bring cleared logs back.
+const norm = (x) => (typeof x === "string" ? { t: 0, l: x } : x);
+async function getLogEntries(env) {
+  const cutoff = Number(await env.KV.get("logsClearedAt")) || 0;
+  const cur = ((await env.KV.get("logs", "json")) || []).map(norm);
+  return cur.filter((e) => e.t >= cutoff);
+}
+async function getLogs(env) {
+  return (await getLogEntries(env)).map((e) => e.l);
+}
 async function addLogs(env, lines) {
-  const cur = (await env.KV.get("logs", "json")) || [];
-  await env.KV.put("logs", JSON.stringify(cur.concat(lines).slice(-300)));
+  const now = Date.now();
+  const cur = await getLogEntries(env);
+  const add = lines.map((l) => ({ t: now, l }));
+  await env.KV.put("logs", JSON.stringify(cur.concat(add).slice(-300)));
 }
 
 // ---------- GitHub helpers ----------
@@ -58,14 +71,15 @@ function parseJSON(out) {
   try { return m ? JSON.parse(m[0]) : null; } catch { return null; }
 }
 // Gemini with Google Search grounding: gives live, current-affairs answers.
-async function geminiAnswer(env, q, trace) {
+async function geminiAnswer(env, q, trace, meta) {
   if (!env.GEMINI_KEY) {
     trace.push("Gemini skipped: GEMINI_KEY is not set in Cloudflare");
     return null;
   }
   const model = env.GEMINI_MODEL || "gemini-2.5-flash";
   try {
-    trace.push("Asking Gemini (" + model + ")...");
+    trace.push("Gemini API is active. Asking " + model + " (with Google Search)...");
+    const t0 = Date.now();
     const r = await fetch(
       "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
       {
@@ -95,14 +109,15 @@ async function geminiAnswer(env, q, trace) {
       trace.push("Gemini returned an empty answer" + (d.promptFeedback ? " (blocked: " + JSON.stringify(d.promptFeedback) + ")" : ""));
       return null;
     }
-    trace.push("Gemini answered.");
+    trace.push("Gemini answered in " + (Date.now() - t0) + " ms.");
+    meta.via = "Gemini (" + model + ")";
     return out;
   } catch (e) {
     trace.push("Gemini FAILED: " + e.message);
     return null;
   }
 }
-async function answer(env, text, trace) {
+async function answer(env, text, trace, meta) {
   if (!text || text.length < 3) {
     trace.push("Text too short (under 3 characters), skipped");
     return null;
@@ -128,7 +143,7 @@ async function answer(env, text, trace) {
   if (!a.is_question) return null;
   const q = a.corrected || text;
   trace.push("Corrected question: " + q);
-  const g = await geminiAnswer(env, q, trace);
+  const g = await geminiAnswer(env, q, trace, meta);
   if (g) return g;
   trace.push("Falling back to Llama 70B...");
   const step2 = await env.AI.run(SMART_MODEL, {
@@ -143,7 +158,8 @@ async function answer(env, text, trace) {
     max_tokens: 250,
   });
   const out = (step2.response || "").trim();
-  trace.push(out ? "Llama 70B answered." : "Llama 70B returned an empty answer");
+  trace.push(out ? "Llama 70B answered (fallback, NOT Gemini)." : "Llama 70B returned an empty answer");
+  if (out) meta.via = "Llama 70B fallback";
   return out || null;
 }
 
@@ -163,15 +179,20 @@ export default {
       if (p === "/ask") {
         const { text } = await request.json();
         const trace = [];
+        const meta = { via: "" };
         try {
-          return json({ reply: await answer(env, text, trace), trace });
+          return json({ reply: await answer(env, text, trace, meta), trace, via: meta.via });
         } catch (e) {
           trace.push("Worker error: " + e.message);
           return json({ error: e.message, trace }, 500);
         }
       }
       if (p === "/api/bot/config")
-        return json({ config: await getConfig(env), stop: !!(await env.KV.get("stop")) });
+        return json({
+          config: await getConfig(env),
+          stop: !!(await env.KV.get("stop")),
+          gemini: { configured: !!env.GEMINI_KEY, model: env.GEMINI_MODEL || "gemini-2.5-flash" },
+        });
       if (p === "/api/bot/log") {
         const { lines } = await request.json();
         await addLogs(env, (lines || []).slice(0, 100));
@@ -188,7 +209,7 @@ export default {
       if (p === "/api/state")
         return json({
           config: await getConfig(env),
-          logs: (await env.KV.get("logs", "json")) || [],
+          logs: await getLogs(env),
           run: await latestRun(env),
           stop: !!(await env.KV.get("stop")),
           githubLinked: !!(env.GH_TOKEN && env.GH_REPO),
@@ -229,12 +250,20 @@ export default {
       }
 
       if (p === "/api/clear-logs" && request.method === "POST") {
+        await env.KV.put("logsClearedAt", String(Date.now()));
         await env.KV.put("logs", "[]");
         return json({ ok: true });
       }
 
       if (p === "/api/reset-login" && request.method === "POST") {
         if (!env.GH_TOKEN || !env.GH_REPO) return json({ error: "GitHub not linked" }, 400);
+        // A running bot saves its login back to the cache when it stops, which would undo the reset
+        const cur = await latestRun(env);
+        if (cur && (cur.status === "in_progress" || cur.status === "queued" || cur.status === "waiting" || cur.status === "requested")) {
+          const why = "The bot is still running or starting, so it would save the login again. Click Stop, wait until the status says Stopped, then click Reset.";
+          await addLogs(env, [ts() + "[dashboard] Reset refused. " + why]);
+          return json({ error: why }, 400);
+        }
         // Cache keys are "wa-auth-<run id>", so list every cache with that prefix and delete each by id
         const lr = await gh(env, "/actions/caches?key=wa-auth-&per_page=100");
         const ld = await lr.json().catch(() => ({}));

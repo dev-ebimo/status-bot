@@ -16,7 +16,9 @@ let queue = [];
 const seen = new Set();
 let pairingRequested = false;
 let eventsSeen = 0;
+let geminiInfo = null;
 let heartbeatOn = false;
+let loginNoticeShown = false;
 
 // ---- logging: prints locally AND sends to the dashboard ----
 function log(...a) {
@@ -52,6 +54,7 @@ async function loadConfig() {
     if (configFailing) log("Dashboard connection restored.");
     configFailing = false;
     if (d.config) cfg = { ...cfg, ...d.config };
+    if (d.gemini) geminiInfo = d.gemini;
     if (d.stop) await shutdown("Stop requested from dashboard. Shutting down.");
   } catch (e) {
     if (!configFailing) log("FAILED at stage 'loading dashboard config': " + errText(e) + " (check WORKER_URL and BOT_SECRET)");
@@ -84,14 +87,23 @@ async function start() {
   // First-time login: pairing code (shown in the dashboard logs)
   if (!state.creds.registered && !pairingRequested) {
     pairingRequested = true;
+    log("No saved WhatsApp login found. Starting first-time pairing...");
     if (!cfg.botPhone) {
       await shutdown("Not logged in and no 'Bot's own WhatsApp number' set in dashboard settings. Set it, save, and start again.", 1);
     }
-    await new Promise((r) => setTimeout(r, 3000));
-    const code = await sock.requestPairingCode(cfg.botPhone);
-    log("=========== PAIRING CODE: " + code + " ===========");
-    log("WhatsApp > Linked devices > Link a device > Link with phone number instead");
-    await flush();
+    try {
+      await new Promise((r) => setTimeout(r, 3000));
+      log("Requesting pairing code for " + cfg.botPhone + "...");
+      const code = await sock.requestPairingCode(cfg.botPhone);
+      log("=========== PAIRING CODE: " + code + " ===========");
+      log("WhatsApp > Linked devices > Link a device > Link with phone number instead");
+      await flush();
+    } catch (e) {
+      await shutdown("FAILED at stage 'requesting pairing code': " + errText(e) + ". Check the bot number (country code, digits only), then start again.", 1);
+    }
+  } else if (state.creds.registered && !loginNoticeShown) {
+    loginNoticeShown = true;
+    log("Saved WhatsApp login found, so no pairing code is needed. To get a new code: Stop the bot, wait for 'Stopped', click Reset WhatsApp login, then Start.");
   }
 
   sock.ev.on("connection.update", ({ connection, lastDisconnect }) => {
@@ -108,7 +120,7 @@ async function start() {
         shutdown("Logged out by WhatsApp. Saved login removed. Start the bot again to get a new pairing code.", 1);
       } else {
         log("WhatsApp connection closed (code " + code + ": " + (lastDisconnect?.error?.message || "unknown") + "). Reconnecting...");
-        start(); // reconnect
+        start().catch((e) => shutdown("FAILED at stage 'reconnecting to WhatsApp': " + errText(e), 1)); // reconnect
       }
     }
   });
@@ -185,6 +197,9 @@ function registerStatusListener(sock) {
           log("Not a question, skipped.");
           continue;
         }
+        log("Answer source: " + (data.via || "unknown"));
+        if (geminiInfo && geminiInfo.configured && !String(data.via).startsWith("Gemini"))
+          log("WARNING: Gemini is active but was NOT used for this answer. See the [worker] lines above for why.");
         log("Reply text: " + reply);
 
         if (!cfg.replyEnabled) {
@@ -211,7 +226,10 @@ if (!BASE || !BOT_SECRET) {
 }
 await loadConfig();
 log("Bot starting. Target: " + (cfg.targetNumber || "(not set)") + ", window: " + cfg.runMinutes + " min");
+if (!geminiInfo) log("Gemini API: unknown (redeploy the latest worker.js to Cloudflare to see this).");
+else if (geminiInfo.configured) log("Gemini API: active, key found in Cloudflare (model: " + geminiInfo.model + ").");
+else log("Gemini API: NOT active. GEMINI_KEY is missing in Cloudflare, so answers will use the Llama fallback.");
 setInterval(flush, 5000);
 setInterval(loadConfig, 20000);
 setTimeout(() => shutdown("Time window finished. Shutting down."), cfg.runMinutes * 60 * 1000);
-start();
+start().catch((e) => shutdown("FAILED at stage 'starting WhatsApp': " + errText(e), 1));
