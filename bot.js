@@ -87,6 +87,7 @@ async function start() {
   // First-time login: pairing code (shown in the dashboard logs)
   if (!state.creds.registered && !pairingRequested) {
     pairingRequested = true;
+    loginNoticeShown = true; // the reconnect after pairing is normal, so don't print the "saved login found" notice
     log("No saved WhatsApp login found. Starting first-time pairing...");
     if (!cfg.botPhone) {
       await shutdown("Not logged in and no 'Bot's own WhatsApp number' set in dashboard settings. Set it, save, and start again.", 1);
@@ -141,7 +142,7 @@ function registerStatusListener(sock) {
       try {
         eventsSeen++;
         if (msg.key.remoteJid !== "status@broadcast") {
-          log("[diag] Non-status event (" + type + ") from " + jidNum(msg.key.remoteJid || "?") + ". Ignored.");
+          log("[diag] Non-status event (" + type + ") from " + jidNum(msg.key.remoteJid || "?") + (msg.pushName ? " (" + msg.pushName + ")" : "") + ". Ignored.");
         }
         if (msg.key.remoteJid !== "status@broadcast" || msg.key.fromMe) continue;
         if (seen.has(msg.key.id)) continue;
@@ -150,6 +151,7 @@ function registerStatusListener(sock) {
         log("New status detected.");
         const poster = msg.key.participant || msg.participant || "";
         const posterAlt = msg.key.participantAlt || msg.key.participantPn || "";
+        log("[diag] Status key: " + JSON.stringify(msg.key));
         log("Status owner: " + jidNum(poster) + (posterAlt ? " (alt: " + jidNum(posterAlt) + ")" : ""));
 
         stage = "matching target";
