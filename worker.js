@@ -235,9 +235,25 @@ export default {
 
       if (p === "/api/reset-login" && request.method === "POST") {
         if (!env.GH_TOKEN || !env.GH_REPO) return json({ error: "GitHub not linked" }, 400);
-        await gh(env, "/actions/caches?key=wa-auth-", "DELETE");
-        await addLogs(env, [ts() + "[dashboard] Saved WhatsApp login deleted. Next start will show a new pairing code."]);
-        return json({ ok: true });
+        // Cache keys are "wa-auth-<run id>", so list every cache with that prefix and delete each by id
+        const lr = await gh(env, "/actions/caches?key=wa-auth-&per_page=100");
+        const ld = await lr.json().catch(() => ({}));
+        if (!lr.ok) {
+          const why = "GitHub refused to list caches: HTTP " + lr.status + " " + (ld.message || "") + " (token needs Actions: Read and write)";
+          await addLogs(env, [ts() + "[dashboard] Reset FAILED. " + why]);
+          return json({ error: why }, 400);
+        }
+        const caches = ld.actions_caches || [];
+        let deleted = 0;
+        for (const c of caches) {
+          const dr = await gh(env, "/actions/caches/" + c.id, "DELETE");
+          if (dr.status === 204) deleted++;
+        }
+        const note = !caches.length
+          ? "No saved WhatsApp login found on GitHub (nothing to delete). Next start will show a pairing code."
+          : "Deleted " + deleted + " of " + caches.length + " saved login(s)." + (deleted < caches.length ? " Some could not be deleted, check GH_TOKEN permissions." : " Next start will show a new pairing code.");
+        await addLogs(env, [ts() + "[dashboard] " + note]);
+        return json({ ok: deleted === caches.length, note });
       }
     }
     return json({ error: "not found" }, 404);
@@ -331,7 +347,7 @@ async function refresh(){
 async function act(path,okmsg,confirmMsg){
   if(confirmMsg && !confirm(confirmMsg)) return;
   var r = await api(path,"POST");
-  say(r.error ? "Error: "+r.error : okmsg); refresh();
+  say(r.error ? "Error: "+r.error : (r.note||okmsg)); refresh();
 }
 $("start").onclick=function(){act("/api/start","Start requested.")};
 $("stop").onclick=function(){act("/api/stop","Stop requested.")};

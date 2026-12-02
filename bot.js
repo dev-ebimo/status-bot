@@ -4,6 +4,7 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
+import fs from "node:fs";
 
 // Only 2 values come from GitHub secrets. Everything else is set in the dashboard.
 const BASE = (process.env.WORKER_URL || "").replace(/\/$/, "");
@@ -102,7 +103,9 @@ async function start() {
     if (connection === "close") {
       const code = lastDisconnect?.error?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
-        shutdown("Logged out by WhatsApp. Click 'Reset WhatsApp login' in the dashboard, then start again.", 1);
+        // Remove the dead login so the workflow doesn't save it back to the cache
+        try { fs.rmSync("auth", { recursive: true, force: true }); } catch {}
+        shutdown("Logged out by WhatsApp. Saved login removed. Start the bot again to get a new pairing code.", 1);
       } else {
         log("WhatsApp connection closed (code " + code + ": " + (lastDisconnect?.error?.message || "unknown") + "). Reconnecting...");
         start(); // reconnect
